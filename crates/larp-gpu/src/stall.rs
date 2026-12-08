@@ -289,7 +289,13 @@ pub(crate) fn start() {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
                 }
-                let s = since.elapsed().as_secs();
+                // A removed device stops frames for good: said within a
+                // second, before the title's own watchdog ends the run.
+                let stalled = since.elapsed();
+                if stalled >= std::time::Duration::from_secs(1) {
+                    crate::host::end_if_removed(stalled);
+                }
+                let s = stalled.as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
@@ -383,13 +389,14 @@ pub(crate) fn say(why: &str) {
     // What waiting queues hold: a title thread may wait for a fence whose
     // signal a queue holds behind a wait (`crate::queue::held_report`).
     let queues = crate::queue::held_report();
+    let line = crate::host::stall_line_state();
     let locks = crate::watch::locks_state();
     let taker = |w: usize| {
         let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
         format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
     };
     let head = format!(
-        "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
+        "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}; {line}",
         crate::host::submitting_now(),
         lines.len(),
         if locks.0 { "held" } else { "free" },

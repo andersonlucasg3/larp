@@ -172,6 +172,10 @@ enum Command {
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
     NvProfile {
+        /// Set the shader heap from the card's VRAM (2048 MiB from 12 GB up,
+        /// 1024 below; requires Administrator).
+        #[arg(long, conflicts_with = "mb")]
+        auto: bool,
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
@@ -277,7 +281,11 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(heap);
+                #[cfg(windows)]
+                let recommended = nvprofile::nvidia_vram_mb().map(nvprofile::recommended_mb);
+                #[cfg(not(windows))]
+                let recommended = None;
+                advisor::check(heap, recommended);
                 mods::load_all(host);
             }
             run::run(
@@ -294,10 +302,12 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
+        Command::NvProfile { auto, mb, remove, exes } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
             if remove {
                 nvprofile::remove()
+            } else if auto {
+                nvprofile::install_auto(&names)
             } else if let Some(mb) = mb {
                 nvprofile::install(mb, &names)
             } else {

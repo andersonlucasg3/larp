@@ -363,6 +363,60 @@ pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
     Some(bytes.map(|b| b >> 20))
 }
 
+/// The shader heap a card with `vram_mb` of dedicated VRAM calls for, in MiB:
+/// 2048 from 12 GB up, 1024 below.
+///
+/// A 12 GB card reports about 11,943 MB of dedicated memory through DXGI (12
+/// GiB is 12,288 MiB) and an 8–10 GB one about 8,100–10,240 MB; the launcher
+/// (`docs/launchers/2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat`) and
+/// `docs/troubleshooting-and-crashes.md` recommend 1024 for the latter and
+/// 2048 from 12 GB up.
+pub fn recommended_mb(vram_mb: u64) -> u32 {
+    let [low, high] = SIZES_MB;
+    if vram_mb >= 11_000 {
+        high
+    } else {
+        low
+    }
+}
+
+/// The dedicated video memory of the largest NVIDIA adapter, in MiB, read
+/// through DXGI without creating a device: `None` without an NVIDIA adapter or
+/// when DXGI fails.
+pub fn nvidia_vram_mb() -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+    // SAFETY: creating a DXGI factory and enumerating the adapters it owns;
+    // every call's result is checked before it is used.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut best: Option<usize> = None;
+        for index in 0..32 {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.VendorId == 0x10de {
+                let bytes = desc.DedicatedVideoMemory;
+                best = Some(best.map_or(bytes, |b| b.max(bytes)));
+            }
+        }
+        best.map(|bytes| (bytes >> 20) as u64)
+    }
+}
+
+/// `nv-profile --auto`: set the shader heap from the card's dedicated VRAM.
+pub fn install_auto(exes: &[String]) -> Result<()> {
+    let Some(vram_mb) = nvidia_vram_mb() else {
+        bail!("no NVIDIA adapter found: --auto needs one; use --mb 1024|2048");
+    };
+    let mb = recommended_mb(vram_mb);
+    println!("larp.exe: {vram_mb} MB of VRAM, so the shader heap is set to {mb} MiB");
+    install(mb, exes)
+}
+
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");
@@ -422,5 +476,15 @@ mod tests {
         assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
         let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
         assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
+    }
+
+    #[test]
+    fn recommended_mb_is_2048_from_12_gb_up() {
+        assert_eq!(recommended_mb(11_943), 2048);
+        assert_eq!(recommended_mb(16_384), 2048);
+        assert_eq!(recommended_mb(11_000), 2048);
+        assert_eq!(recommended_mb(10_240), 1024);
+        assert_eq!(recommended_mb(8_192), 1024);
+        assert_eq!(recommended_mb(0), 1024);
     }
 }

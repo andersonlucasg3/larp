@@ -2001,18 +2001,18 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
         Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
+        Some(gb) if gb <= 48 => 16,
+        Some(_) => 32,
         None => 8,
     }
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
+/// ([`holding_input`]): one for each logical processor, up to 32 and to what
 /// the memory lets ([`memory_cap`]). The title draws its menu and nothing
 /// else then, and the workers stay below its threads' priority.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    logical.clamp(2, 32).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -2655,7 +2655,7 @@ mod tests {
         assert_eq!(default_workers_for(12, Some(63)), 9);
         assert_eq!(default_workers_for(12, None), 8);
         // A large PC keeps what it had without the cap.
-        assert_eq!(default_workers_for(32, Some(63)), 16);
+        assert_eq!(default_workers_for(32, Some(63)), 24);
         assert_eq!(default_workers_for(32, Some(127)), 24);
         assert_eq!(default_workers_for(64, Some(255)), 24);
         // Never fewer than 2, and memory never raises the count.
@@ -2723,8 +2723,8 @@ mod tests {
         assert_eq!(hold_workers_for(12, Some(15)), 4);
         assert_eq!(hold_workers_for(12, Some(23)), 6);
         assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
-        assert_eq!(hold_workers_for(64, Some(255)), 24);
+        assert_eq!(hold_workers_for(32, Some(63)), 32);
+        assert_eq!(hold_workers_for(64, Some(255)), 32);
         assert_eq!(hold_workers_for(1, None), 2);
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");

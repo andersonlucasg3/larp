@@ -8,16 +8,17 @@
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
-pub fn check(heap: Option<Option<u32>>) {
+pub fn check(heap: Option<Option<u32>>, recommended: Option<u32>) {
     if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
 
     // 1. NVIDIA shader heap check
     if let Some(heap_mb) = heap {
-        if heap_mb.is_none_or(|mb| mb < 1024) {
+        let size = recommended.unwrap_or(2048);
+        if heap_mb.is_none_or(|mb| mb < size) {
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
+            eprintln!("{}", larp_core::i18n::format("advisor.nv_heap_fix", &[&size]));
         }
     }
 
@@ -28,7 +29,7 @@ pub fn check(heap: Option<Option<u32>>) {
 }
 
 #[cfg(not(windows))]
-pub fn check(_heap: Option<Option<u32>>) {}
+pub fn check(_heap: Option<Option<u32>>, _recommended: Option<u32>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running

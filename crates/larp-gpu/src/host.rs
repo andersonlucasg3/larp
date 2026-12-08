@@ -2513,6 +2513,69 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+/// Why `device` was removed; `None` while it works.
+fn removal_reason(device: &ID3D12Device) -> Option<windows::core::Error> {
+    // SAFETY: a plain query; a D3D12 device is free-threaded.
+    unsafe { device.GetDeviceRemovedReason() }.err()
+}
+
+/// Ends the run if the host device is gone, as the stall watcher looks
+/// while no frame begins ([`crate::stall`]); never makes the device. A GPU
+/// reset (a TDR) while nothing of ours is in flight (the line empty, the
+/// submitting thread between submissions) is found by no submission and
+/// no landing: the title then waits on a fence that never moves, and its
+/// own 30 s watchdog ends the run with a write to address 0 and nothing
+/// said. Here the removal is said with its reason, the line's flights and
+/// the device-removed data.
+pub(crate) fn end_if_removed(stalled: std::time::Duration) {
+    let Some(host) = host_if_initialized() else { return };
+    if removal_reason(&host.device).is_none() {
+        return;
+    }
+    // The device-removed data names the commands of the lists still in
+    // the line; the line is let go before `fail`, which says its flights.
+    let data = match LINE.try_lock() {
+        Ok(line) => {
+            let flights = flights_of(&line);
+            let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+            host.removal_data(&runs)
+        }
+        Err(_) => host.removal_data(&[]),
+    };
+    fail(format_args!(
+        "host GPU device removed while no frame began for {:.1} s{data}",
+        stalled.as_secs_f64()
+    ));
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    /// A device of its own on WARP (none shared with the run's host), so
+    /// removing it leaves every other test's device alone.
+    fn warp_device() -> ID3D12Device {
+        // SAFETY: plain creation calls; the out pointer is a local.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("WARP device");
+            device.expect("WARP device")
+        }
+    }
+
+    #[test]
+    fn a_removed_device_is_seen_and_a_working_one_is_not() {
+        let device = warp_device();
+        assert!(removal_reason(&device).is_none(), "a fresh device reads as removed");
+        // SAFETY: the device is this test's own; removing it is the point.
+        unsafe { device.cast::<ID3D12Device5>().expect("ID3D12Device5").RemoveDevice() };
+        let reason = removal_reason(&device).expect("a removed device reads as working");
+        assert_eq!(reason.code(), DXGI_ERROR_DEVICE_REMOVED);
+    }
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
@@ -4739,6 +4802,45 @@ struct CardPlan {
     inflight_landed: u32,
 }
 
+/// One compare (and optional in-flight fetch) for consecutive pieces of one buffer.
+struct PieceRun {
+    owner: usize,
+    first: u32,
+    pieces: u32,
+    at: u32,
+}
+
+fn plan_pieces(runs: &mut Vec<PieceRun>, floor: usize, owner: usize, first: u32, pieces: u32,
+    next: &mut u32, capacity: u64) -> Option<u32> {
+    let end = first + pieces;
+    if runs.len() > floor && let Some(last) = runs.last_mut() && first <= last.first + last.pieces {
+        let extra = end.saturating_sub(last.first + last.pieces);
+        if u64::from(*next) + u64::from(extra) > capacity { return None; }
+        last.pieces += extra;
+        *next += extra;
+        return Some(last.at + (first - last.first));
+    }
+    if u64::from(*next) + u64::from(pieces) > capacity { return None; }
+    let at = *next;
+    runs.push(PieceRun { owner, first, pieces, at });
+    *next += pieces;
+    Some(at)
+}
+
+#[test]
+fn disjoint_declarations_share_flags_only_for_the_same_buffers_pieces() {
+    let mut runs = Vec::new();
+    let mut next = 7;
+    assert_eq!(plan_pieces(&mut runs, 0, 0, 1, 2, &mut next, 12), Some(7));
+    assert_eq!(plan_pieces(&mut runs, 0, 1, 2, 2, &mut next, 12), Some(8));
+    assert_eq!(plan_pieces(&mut runs, 0, 2, 6, 1, &mut next, 12), Some(10));
+    assert_eq!(plan_pieces(&mut runs, 2, 3, 6, 1, &mut next, 12), Some(11));
+    assert_eq!(plan_pieces(&mut runs, 2, 4, 6, 2, &mut next, 12), None);
+    assert_eq!(plan_pieces(&mut runs, 2, 5, 6, 1, &mut next, 12), Some(11));
+    assert_eq!(next, 12);
+    assert_eq!(runs.iter().map(|r| (r.owner, r.first, r.pieces)).collect::<Vec<_>>(), [(0,1,3),(2,6,1),(3,6,1)]);
+}
+
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
 /// steps' counts (`crate::safecopy::steps_line`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -5901,6 +6003,100 @@ static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A non-blocking snapshot of the submission line for a stall report. The
+/// watcher must not wait on the line: the relay may be the thread holding it.
+pub(crate) fn stall_line_state() -> String {
+    match LINE.try_lock() {
+        Ok(line) => line_state(&line),
+        Err(std::sync::TryLockError::Poisoned(error)) => {
+            let line = error.into_inner();
+            format!("submission line: poisoned lock; {}", line_state(&line))
+        }
+        Err(std::sync::TryLockError::WouldBlock) => "submission line: lock busy".to_owned(),
+    }
+}
+
+fn line_state(line: &Line) -> String {
+    let flights = line
+        .line
+        .iter()
+        .filter_map(|item| match item {
+            Late::Run(flight) => Some(flight.number),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let writes = line
+        .line
+        .iter()
+        .filter(|item| matches!(item, Late::Write(..)))
+        .count();
+    let signals = line
+        .line
+        .iter()
+        .filter(|item| matches!(item, Late::Signal(..)))
+        .count();
+    format!(
+        "submission line: entries={} flights={} lists={}/{} writes={} signals={} in_hand={} landed={} written_ranges={} copies={} settling={} poke={} first_flight={:?} last_flight={:?}",
+        line.line.len(),
+        flights.len(),
+        line.lists,
+        LATE_MOST,
+        writes,
+        signals,
+        line.in_hand.len(),
+        line.landed.len(),
+        line.written.len(),
+        line.by_copy.len(),
+        line.settling,
+        line.poke,
+        flights.first(),
+        flights.last(),
+    )
+}
+
+#[cfg(test)]
+mod stall_line_tests {
+    use super::*;
+
+    #[test]
+    fn stall_line_snapshot_reports_pending_work() {
+        // A late signal holds a reference to its fence (#3033): a CPU-made fence
+        // stands in for one a device would have made, as in `late_signal_tests`.
+        let mut fence: crate::object::This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+            crate::object::S_OK
+        );
+        let line = Line {
+            line: vec![
+                Late::Write(0x1000, crate::queue::Written::Value(7), 4, 3),
+                Late::Signal(crate::fence::FenceRef::retain(fence), 9),
+            ],
+            written: vec![(0x1000, 0x1004)],
+            by_copy: vec![(0, 0x1000, 0x1004)],
+            lists: 2,
+            settling: true,
+            poke: true,
+            landed: Vec::new(),
+            in_hand: vec![(0x3000, crate::queue::Written::Value(11), 4)],
+        };
+        let report = line_state(&line);
+        assert!(report.contains("entries=2"));
+        assert!(report.contains("writes=1"));
+        assert!(report.contains("signals=1"));
+        assert!(report.contains("in_hand=1"));
+        assert!(report.contains("lists=2/256"));
+        assert!(report.contains("settling=true"));
+        assert!(report.contains("poke=true"));
+    }
+
+    #[test]
+    fn stall_line_snapshot_does_not_wait_for_a_busy_line() {
+        let _line = LINE.lock().unwrap_or_else(|error| error.into_inner());
+        assert_eq!(stall_line_state(), "submission line: lock busy");
+    }
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
@@ -9315,7 +9511,9 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
+        let mut compares = Vec::new();
         for (shadow, ranges) in &declared {
+            let floor = compares.len();
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -9330,21 +9528,19 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let result = twin.then(|| plan_pieces(&mut compares, floor, plan.ranges.len(),
+                    span.first, span.pieces, &mut at, work.differs.2 / 4)).flatten();
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
                     span,
-                    at,
-                    compared,
+                    at: result.unwrap_or(0),
+                    compared: result.is_some(),
                 });
-                if compared {
-                    at += span.pieces;
-                }
             }
         }
         work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        if !compares.is_empty() {
             let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -9370,16 +9566,17 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                    for run in &compares {
+                        let r = &plan.ranges[run.owner];
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
                         };
                         let store = flown;
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
+                        let constants = [run.first, r.span.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces, 1, 1);
+                        list.Dispatch(run.pieces, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
@@ -9401,14 +9598,15 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
                         let mut every = true;
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                        for run in &compares {
+                            let r = &plan.ranges[run.owner];
                             let Some((_, Some(_), size)) = r.shadow.card_sides() else {
                                 every = false;
                                 continue;
                             };
-                            let groups = r.span.pieces.clamp(1, 65535);
+                            let groups = run.pieces.clamp(1, 65535);
                             let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
+                                [run.first, r.span.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);

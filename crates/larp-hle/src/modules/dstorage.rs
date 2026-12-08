@@ -455,7 +455,7 @@ fn total_ram_gib() -> Option<u64> {
 /// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
 /// default, plus per-worker decode allocations and thread stacks). Bounding
 /// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
-/// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
+/// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=48 GiB, 32 above, 8 if unknown;
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
 /// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
 /// on high-core-count, 16–32 GiB PCs while workers run at
@@ -466,8 +466,8 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
         Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
+        Some(gb) if gb <= 48 => 16,
+        Some(_) => 32,
         None => 8,
     }
 }
@@ -1494,10 +1494,10 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(31), 24), 12);
         assert_eq!(dstorage_workers_for(Some(32), 16), 12);
         assert_eq!(dstorage_workers_for(Some(33), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
-        assert_eq!(dstorage_workers_for(Some(128), 32), 24);
+        assert_eq!(dstorage_workers_for(Some(63), 32), 32);
+        assert_eq!(dstorage_workers_for(Some(64), 32), 32);
+        assert_eq!(dstorage_workers_for(Some(65), 32), 32);
+        assert_eq!(dstorage_workers_for(Some(128), 32), 32);
         assert_eq!(dstorage_workers_for(None, 12), 8);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
